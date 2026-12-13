@@ -19,6 +19,7 @@ const acp_types = @import("types.zig");
 const sessions = @import("sessions.zig");
 const history_pages = @import("history_pages.zig");
 const prompt_handler = @import("prompt.zig");
+const program_status = @import("../ui/terminal/program_status.zig");
 const prompt_test_controls = @import("prompt_test_controls.zig");
 const startup_state = @import("../core/config/startup_state.zig");
 const skill_loading = @import("../core/skills/skill_loading.zig");
@@ -412,6 +413,11 @@ pub const ServerState = struct {
     store_notices: std.ArrayList([]u8) = .empty,
     /// Selects fx's terminal or embedded base prompt for this connection.
     terminal_ui: bool = true,
+    /// OSC 7501 reports for a program status reader, such as a terminal
+    /// multiplexer that owns this process's PTY. Written to stderr, which
+    /// shares the PTY when `fx acp` runs in one, never to stdout, which
+    /// carries the ACP protocol.
+    program_status: program_status.Reporter = .{},
     client_fs_read: bool = false,
     client_fs_write: bool = false,
     client_terminal: bool = false,
@@ -3431,8 +3437,40 @@ fn notificationTargetsActiveSession(
     return true;
 }
 
+/// Writes an OSC 7501 report to stderr when the activity changes. A terminal
+/// multiplexer that owns this process's PTY reads it to show fx's state, and
+/// a terminal without the protocol ignores it. Nothing reaches stdout, which
+/// carries the ACP protocol.
+fn publishProgramStatus(state: *ServerState, activity: program_status.Activity) void {
+    writeProgramStatus(state.program_status.update(activity));
+}
+
+/// Writes what a finished turn left, as its own reporter state.
+fn publishTurnSettled(state: *ServerState, settled: program_status.Settled) void {
+    state.program_status.settleNow(settled);
+    writeProgramStatus(state.program_status.update(.settled));
+}
+
+/// The state a finished turn reports: a completed or refused turn is news,
+/// and one that was cancelled or paused waits for the next instruction.
+fn settledFor(outcome: prompt_handler.TerminalOutcome) program_status.Settled {
+    return switch (outcome) {
+        .stop_reason => |reason| switch (reason) {
+            .end_turn, .refused, .max_output_tokens, .max_model_turns => .done,
+            .cancelled, .yielded => .idle,
+        },
+        .rpc_error => .@"error",
+    };
+}
+
+fn writeProgramStatus(report: ?[]const u8) void {
+    const bytes = report orelse return;
+    std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), bytes) catch {};
+}
+
 fn promptWorkerMain(active: *ActivePrompt) void {
     if (active.state.active_session) |*session| awaitTokenPassForPrompt(active.state, &session.cancel_flag);
+    publishProgramStatus(active.state, .working);
     const outcome: prompt_handler.TerminalOutcome = prompt_handler.handlePromptWithInputId(
         active.state,
         active.alloc,
@@ -3473,6 +3511,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
     } else null;
     defer if (finished_steering) |finished| finished.deinit(active.alloc);
     active.reapable.store(true, .seq_cst);
+    publishTurnSettled(active.state, settledFor(outcome));
     publishPromptOutcome(active, outcome) catch {};
     if (finished_steering) |finished| publishSteeringOutcomes(active, outcome, finished) catch {};
     catalog_update.wakeReader(active.state);
@@ -9710,4 +9749,29 @@ test "ACP answers every missing or expired sign-in with auth_required, and no ot
     }
     try std.testing.expect(signInRequiredError(error.CredentialStorageUnavailable, .gateway) == null);
     try std.testing.expect(signInRequiredError(error.OutOfMemory, .gateway) == null);
+}
+
+test "ACP program status: a turn reports done, idle or error as it ends" {
+    try std.testing.expectEqual(program_status.Settled.done, settledFor(.{ .stop_reason = .end_turn }));
+    try std.testing.expectEqual(program_status.Settled.done, settledFor(.{ .stop_reason = .refused }));
+    // A cancelled or paused turn waits for the next instruction.
+    try std.testing.expectEqual(program_status.Settled.idle, settledFor(.{ .stop_reason = .cancelled }));
+    try std.testing.expectEqual(program_status.Settled.idle, settledFor(.{ .stop_reason = .yielded }));
+    // A prompt that failed without a turn outcome is an error.
+    try std.testing.expectEqual(program_status.Settled.@"error", settledFor(.{ .rpc_error = .{ .code = -32603, .message = "boom" } }));
+}
+
+test "ACP program status: the reporter says working, then what the turn left" {
+    var reporter = program_status.Reporter{};
+    try std.testing.expectEqualStrings(
+        "\x1b]7501;state=working:app=fx\x1b\\",
+        reporter.update(.working).?,
+    );
+    // An unchanged activity writes nothing again.
+    try std.testing.expect(reporter.update(.working) == null);
+    reporter.settleNow(.done);
+    try std.testing.expectEqualStrings(
+        "\x1b]7501;state=done:app=fx\x1b\\",
+        reporter.update(.settled).?,
+    );
 }

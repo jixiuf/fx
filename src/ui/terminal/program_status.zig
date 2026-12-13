@@ -57,7 +57,7 @@ pub const Activity = union(enum) {
     settled,
 };
 
-const Settled = enum { idle, done, @"error" };
+pub const Settled = enum { idle, done, @"error" };
 
 /// Owned by the UI thread. Keeps the last report so unchanged activity is
 /// not written to the terminal again on every loop iteration.
@@ -149,6 +149,12 @@ pub const Reporter = struct {
     fn settle(self: *Reporter, next: Settled) void {
         self.settled = next;
         self.settled_reported = false;
+    }
+
+    /// Records that the next settled report shows `next`, for a caller that
+    /// knows the outcome without a `TurnPresentationOutcome`.
+    pub fn settleNow(self: *Reporter, next: Settled) void {
+        self.settle(next);
     }
 };
 
